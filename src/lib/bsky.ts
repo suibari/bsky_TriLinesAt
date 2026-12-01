@@ -132,13 +132,15 @@ async function buildShareText(agent: Agent, lines: { text: string }[], did: stri
 }
 
 /**
- * Creates a diary entry as com.suibari.trilinesat.diary, which Nagi also reads.
- * Nagi shows the entry only when share.nagi marks it with shareToNagi (opt-in, no crosspost).
- * The legacy blue.trilinesat.diary is never written, and Nagi crossposts are gone for the same reason.
+ * Creates a diary entry as com.suibari.trilinesat.diary.
+ * TriLinesAt no longer publishes entries to Nagi: Nagi shows only entries marked shareToNagi,
+ * and only Nagi itself sets that mark (after its own sign-in and terms consent).
+ * Edits keep an existing mark (updateDiaryLines spreads the current record).
+ * The legacy blue.trilinesat.diary is never written.
  */
 export async function createDiary(
   lines: { text: string; image?: Blob; alt?: string }[],
-  share: { bluesky: boolean; nagi?: boolean }
+  share: { bluesky: boolean }
 ) {
   const agent = getAgent();
   const sessionDid = get(session).did!;
@@ -189,7 +191,6 @@ export async function createDiary(
     langs,
     createdAt,
     hubRef: HUB_URI,
-    ...(share.nagi ? { shareToNagi: true } : {})
   };
 
   const { data: entryData } = await agent.api.com.atproto.repo.createRecord({

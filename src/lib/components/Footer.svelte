@@ -10,14 +10,31 @@
   <div
     class="max-w-xl mx-auto px-4 flex flex-col md:flex-row items-center justify-between gap-4"
   >
-    <!-- App Info -->
-    <div class="flex items-center gap-2">
-      <span
-        class="font-bold font-display bg-clip-text text-transparent bg-gradient-to-r from-violet-400 to-fuchsia-400"
+    <!-- App Info + suibari.com brand (same logo as Nagi's sidebar footer) -->
+    <div class="flex flex-col items-center md:items-start gap-2">
+      <a
+        href="https://suibari.com"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="block w-40 p-1 rounded opacity-70 hover:opacity-100 focus-visible:opacity-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-fuchsia-400 transition-opacity"
+        title="suibari.com"
       >
-        {$t("app.title")}
-      </span>
-      <span class="text-xs text-slate-500">© 2026 Suibari</span>
+        <img
+          src="/suibari_logo.png"
+          alt="suibari.com"
+          width="737"
+          height="158"
+          class="block w-full h-auto"
+        />
+      </a>
+      <div class="flex items-center gap-2">
+        <span
+          class="font-bold font-display bg-clip-text text-transparent bg-gradient-to-r from-violet-400 to-fuchsia-400"
+        >
+          {$t("app.title")}
+        </span>
+        <span class="text-xs text-slate-500">© 2026 Suibari</span>
+      </div>
     </div>
 
     <!-- Social Links -->
