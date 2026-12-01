@@ -1,7 +1,7 @@
 <script lang="ts">
   import { getDiaryDate } from "$lib/diaryDate";
-  import type { TriLinesEntry, TriLinesEntryView } from "$lib/types";
-  import { getBlobUrl, likeEntry, unlikeEntry, getPostInteractionState, updateDiaryLines } from "$lib/bsky";
+  import { collectionOf, IDS, type TriLinesEntryView } from "$lib/types";
+  import { getBlobUrl, likeEntry, unlikeEntry, getPostInteractionState, StaleDiaryEditError, updateDiaryLines } from "$lib/bsky";
   import Avatar from "./Avatar.svelte";
   import { session } from "$lib/auth/session";
   import { isPermissionError } from "$lib/auth/permissions";
@@ -10,7 +10,7 @@
   import { goto } from "$app/navigation";
   import { Heart, Pencil, Trash2, X } from "lucide-svelte";
   import { t } from "$lib/i18n";
-  import { Agent } from "@atproto/api";
+  import { Agent, ComAtprotoRepoPutRecord } from "@atproto/api";
   import { userBadges } from "$lib/stores/badges";
   import { NAGI_URL } from "$lib/config";
 
@@ -23,31 +23,37 @@
   export let editable = false;
 
   const MAX_CHARS = 50;
-  let editing = false;
+  let editEntry: TriLinesEntryView | null = null;
   let saving = false;
   let editTexts: string[] = [];
 
+  $: editing = editEntry !== null;
   $: isOwner =
     !!author && $session.isAuthenticated && $session.did === author.did;
   $: canSave =
+    editEntry !== null &&
     !saving &&
     editTexts.every((text) => text.trim().length > 0) &&
-    editTexts.some((text, i) => text !== entry.lines[i]?.text);
+    editTexts.some((text, i) => text !== editEntry?.lines[i]?.text);
 
   function startEdit() {
     editTexts = entry.lines.map((line) => line.text);
-    editing = true;
+    editEntry = entry;
   }
 
   async function saveEdit() {
-    if (!canSave) return;
+    if (!canSave || !editEntry) return;
     saving = true;
     try {
-      const { cid, lines } = await updateDiaryLines(entry.uri, editTexts);
+      const { cid, lines } = await updateDiaryLines(editEntry.uri, editEntry.cid, editTexts);
       entry = { ...entry, cid, lines };
-      editing = false;
+      editEntry = null;
     } catch (e) {
-      alert($t("card.edit_failed") + e);
+      if (e instanceof StaleDiaryEditError || e instanceof ComAtprotoRepoPutRecord.InvalidSwapError) {
+        alert($t("card.edit_conflict"));
+      } else {
+        alert($t("card.edit_failed") + e);
+      }
     } finally {
       saving = false;
     }
@@ -294,13 +300,16 @@
           </span>
         </div>
       {/each}
-      {#if entry.sharedPost || entry.sharedNagiPost}
+      {#if editEntry?.shareToNagi === true && collectionOf(editEntry.uri) === IDS.TriLinesEntry}
+        <p class="text-xs text-slate-400">{$t("card.edit_nagi_note")}</p>
+      {/if}
+      {#if editEntry?.sharedPost || editEntry?.sharedNagiPost}
         <p class="text-xs text-slate-500">{$t("card.edit_shared_note")}</p>
       {/if}
       <div class="flex justify-end gap-2">
         <button
           class="px-4 py-1.5 rounded-lg text-sm text-slate-400 hover:text-white transition-colors"
-          on:click={() => (editing = false)}
+          on:click={() => (editEntry = null)}
           disabled={saving}
         >
           {$t("editor.cancel")}

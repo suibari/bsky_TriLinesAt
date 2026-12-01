@@ -276,9 +276,10 @@ export async function deleteRecord(uri: string) {
   });
 }
 
-// Rewrite the line texts of an own diary entry. Images and shared post refs are kept,
-// and the crossposted Bluesky/Nagi posts are intentionally left unchanged.
-export async function updateDiaryLines(uri: string, texts: string[]) {
+export class StaleDiaryEditError extends Error {}
+
+// Rewrite the line texts of the diary version shown in the editor.
+export async function updateDiaryLines(uri: string, expectedCid: string, texts: string[]) {
   const agent = getAgent();
   const sessionDid = get(session).did;
 
@@ -293,6 +294,7 @@ export async function updateDiaryLines(uri: string, texts: string[]) {
   if (repo !== sessionDid) throw new Error("Cannot edit other user's post");
 
   const { data: current } = await agent.api.com.atproto.repo.getRecord({ repo, collection, rkey });
+  if (!expectedCid || current.cid !== expectedCid) throw new StaleDiaryEditError();
   const record = current.value as any;
   const lines: TriLinesLine[] = record.lines.map((line: TriLinesLine, i: number) => ({
     ...line,
@@ -304,7 +306,7 @@ export async function updateDiaryLines(uri: string, texts: string[]) {
     collection,
     rkey,
     record: { ...record, lines },
-    swapRecord: current.cid // fail instead of overwriting a concurrent change
+    swapRecord: expectedCid
   });
 
   return { cid: data.cid, lines };
