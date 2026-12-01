@@ -25,7 +25,7 @@ export interface TriLinesEntry {
   /** Repo DID resolved by the client. Not written to new records. */
   authorDid: string;
   hubRef?: string; // DID of the "Hub" for global feed aggregation
-  /** Nagi shows the entry as a post only when true. Opt-in from TriLinesAt; always set by Nagi. */
+  /** Nagi shows the entry as a post only when true. Set only by Nagi; TriLinesAt never writes it but keeps it on edit. */
   shareToNagi?: boolean;
 }
 

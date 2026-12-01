@@ -125,7 +125,7 @@ vi.mock('$lib/i18n', () => ({
   locale: { _id: 'locale' }
 }));
 
-import { getEntries, getGlobalFeed, getAllEntriesForRanking, getPostInteractionState, getPds, uploadImage, createDiary, parseHubCursor, getEntryLikes } from '$lib/bsky';
+import { getEntries, getGlobalFeed, getAllEntriesForRanking, getPostInteractionState, getPds, uploadImage, createDiary, parseHubCursor, getEntryLikes, updateDiaryLines } from '$lib/bsky';
 
 globalThis.fetch = vi.fn();
 
@@ -569,21 +569,20 @@ describe('bsky utils', () => {
       expect(collections).toEqual([NEW_ENTRY, 'app.bsky.feed.post']);
     });
 
-    it('Nagiを選んだときだけ日記にshareToNagiの印を付けること', async () => {
-      mockCreateRecord.mockResolvedValue({
-        data: { uri: `at://did:self/${NEW_ENTRY}/rkey123`, cid: 'cid' }
-      });
+    it('日記にshareToNagiの印を付けないこと（Nagiへの公開はNagiからだけ行う）', async () => {
+      mockCreateRecord.mockImplementation(async ({ collection }: any) => ({
+        data: { uri: `at://did:self/${collection}/rkey123`, cid: 'cid' }
+      }));
 
-      await createDiary([{ text: 'Diary entry' }], { bluesky: false, nagi: true });
-      expect(mockCreateRecord.mock.calls[0][0].record.shareToNagi).toBe(true);
-
-      mockCreateRecord.mockClear();
       await createDiary([{ text: 'Diary entry' }], { bluesky: false });
       expect(mockCreateRecord.mock.calls[0][0].record).not.toHaveProperty('shareToNagi');
 
+      // 古い呼び出し方で nagi を渡されても印は付けない。
       mockCreateRecord.mockClear();
-      await createDiary([{ text: 'Diary entry' }], { bluesky: false, nagi: false });
+      await createDiary([{ text: 'Diary entry' }], { bluesky: true, nagi: true } as any);
       expect(mockCreateRecord.mock.calls[0][0].record).not.toHaveProperty('shareToNagi');
+      const putRecord = mockPutRecord.mock.calls.at(-1)?.[0]?.record;
+      if (putRecord) expect(putRecord).not.toHaveProperty('shareToNagi');
     });
 
     it('日記への投稿参照の保存に失敗した場合、linkErrorが返ること', async () => {
@@ -758,6 +757,38 @@ describe('bsky utils', () => {
           { collection: 'blue.trilinesat.like', did: 'did:old', rkey: 'l' },
         ]),
       );
+    });
+  });
+
+  describe('updateDiaryLines', () => {
+    it('編集してもNagiへの公開の印（shareToNagi）など既存の項目を残すこと', async () => {
+      const uri = `at://did:self/${NEW_ENTRY}/r1`;
+      mockGetRecord.mockResolvedValueOnce({
+        data: {
+          uri,
+          cid: 'cid-before',
+          value: {
+            $type: NEW_ENTRY,
+            lines: [{ text: 'a' }, { text: 'b' }, { text: 'c' }],
+            createdAt: '2026-11-30T00:00:00.000Z',
+            hubRef: 'at://hub',
+            shareToNagi: true,
+            replyGate: 'bot',
+          },
+        },
+      });
+      mockPutRecord.mockResolvedValueOnce({ data: { uri, cid: 'cid-after' } });
+
+      await updateDiaryLines(uri, ['A', 'B', 'C']);
+
+      const args = mockPutRecord.mock.calls.at(-1)?.[0];
+      expect(args.swapRecord).toBe('cid-before');
+      expect(args.record).toMatchObject({
+        shareToNagi: true,
+        replyGate: 'bot',
+        hubRef: 'at://hub',
+        lines: [{ text: 'A' }, { text: 'B' }, { text: 'C' }],
+      });
     });
   });
 
