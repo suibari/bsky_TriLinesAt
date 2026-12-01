@@ -125,7 +125,7 @@ vi.mock('$lib/i18n', () => ({
   locale: { _id: 'locale' }
 }));
 
-import { getEntries, getGlobalFeed, getAllEntriesForRanking, getPostInteractionState, getPds, uploadImage, createDiary, parseHubCursor, getEntryLikes, updateDiaryLines } from '$lib/bsky';
+import { getEntries, getGlobalFeed, getAllEntriesForRanking, getPostInteractionState, getPds, uploadImage, createDiary, parseHubCursor, getEntryLikes, StaleDiaryEditError, updateDiaryLines } from '$lib/bsky';
 
 globalThis.fetch = vi.fn();
 
@@ -779,7 +779,7 @@ describe('bsky utils', () => {
       });
       mockPutRecord.mockResolvedValueOnce({ data: { uri, cid: 'cid-after' } });
 
-      await updateDiaryLines(uri, ['A', 'B', 'C']);
+      await updateDiaryLines(uri, 'cid-before', ['A', 'B', 'C']);
 
       const args = mockPutRecord.mock.calls.at(-1)?.[0];
       expect(args.swapRecord).toBe('cid-before');
@@ -789,6 +789,35 @@ describe('bsky utils', () => {
         hubRef: 'at://hub',
         lines: [{ text: 'A' }, { text: 'B' }, { text: 'C' }],
       });
+    });
+
+    it.each([NEW_ENTRY, LEGACY_ENTRY])('公開の印がない日記 %s を編集しても印を付けない', async (collection) => {
+      const uri = `at://did:self/${collection}/r1`;
+      mockGetRecord.mockResolvedValueOnce({
+        data: { uri, cid: 'cid-before', value: { $type: collection, lines: [{ text: 'a' }] } },
+      });
+      mockPutRecord.mockResolvedValueOnce({ data: { uri, cid: 'cid-after' } });
+
+      await updateDiaryLines(uri, 'cid-before', ['A']);
+
+      const args = mockPutRecord.mock.calls[0][0];
+      expect(args.collection).toBe(collection);
+      expect(args.swapRecord).toBe('cid-before');
+      expect(args.record).not.toHaveProperty('shareToNagi');
+    });
+
+    it('表示後に公開状態が変わった日記は書き換えない', async () => {
+      const uri = `at://did:self/${NEW_ENTRY}/r1`;
+      mockGetRecord.mockResolvedValueOnce({
+        data: {
+          uri,
+          cid: 'cid-now-shared',
+          value: { $type: NEW_ENTRY, lines: [{ text: 'a' }], shareToNagi: true },
+        },
+      });
+
+      await expect(updateDiaryLines(uri, 'cid-when-opened', ['A'])).rejects.toBeInstanceOf(StaleDiaryEditError);
+      expect(mockPutRecord).not.toHaveBeenCalled();
     });
   });
 
