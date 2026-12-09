@@ -3,6 +3,8 @@ import { Agent } from '@atproto/api';
 import { createClient } from './client';
 import { hasCurrentWritePermissions } from './permissions';
 import { t } from '$lib/i18n';
+import { goto } from '$app/navigation';
+import { returnPathFromState, takeDidHint } from './didHint';
 
 interface SessionState {
   agent: Agent | null;
@@ -40,6 +42,11 @@ async function initMockSession(): Promise<boolean> {
 }
 
 export async function initSession() {
+  // Nagi のリンクに付く ?did= は、他人の DID が残った URL を共有させないよう、
+  // ログイン状態に関わらず先にアドレスバーから消す。
+  const hint = typeof window !== 'undefined' ? takeDidHint(new URL(window.location.href)) : undefined;
+  if (hint) void goto(hint.rest, { replaceState: true, noScroll: true, keepFocus: true });
+
   if (import.meta.env.DEV && typeof window !== 'undefined') {
     try {
       if (await initMockSession()) return;
@@ -78,7 +85,16 @@ export async function initSession() {
         isAuthenticated: true,
         loading: false
       }));
+
+      // redirect_uri はルート固定なので、did ヒントから始めた認可は開始時のページへ戻す。
+      const returnTo = 'state' in result ? returnPathFromState(result.state) : null;
+      if (returnTo) void goto(returnTo, { replaceState: true });
     } else {
+      if (hint?.did) {
+        // 未ログインなら、その DID で認可画面へ移る（承認は本人が行う）。
+        // 戻る操作などで中断されたら通常の未ログイン表示にする。
+        await client.signIn(hint.did, { state: hint.rest }).catch(() => undefined);
+      }
       session.update(s => ({ ...s, loading: false }));
     }
   } catch (e) {
