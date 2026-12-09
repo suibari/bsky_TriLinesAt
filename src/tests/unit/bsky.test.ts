@@ -9,9 +9,11 @@ const {
   mockUploadBlob,
   mockCreateRecord,
   mockPutRecord,
+  mockDeleteRecord,
   mockImageCompression
 } = vi.hoisted(() => {
   return {
+    mockDeleteRecord: vi.fn(),
     mockPutRecord: vi.fn(),
     mockListRecords: vi.fn(),
     mockGetRecord: vi.fn(),
@@ -91,7 +93,7 @@ vi.mock('svelte/store', async (importOriginal) => {
                   getRecord: mockGetRecord,
                   createRecord: mockCreateRecord,
                   putRecord: mockPutRecord, // Needed for createDiary update
-                  deleteRecord: vi.fn()
+                  deleteRecord: mockDeleteRecord
                 }
               }
             }
@@ -125,7 +127,7 @@ vi.mock('$lib/i18n', () => ({
   locale: { _id: 'locale' }
 }));
 
-import { getEntries, getGlobalFeed, getAllEntriesForRanking, getPostInteractionState, getPds, uploadImage, createDiary, parseHubCursor, getEntryLikes, updateDiaryLines } from '$lib/bsky';
+import { getEntries, getGlobalFeed, getAllEntriesForRanking, getPostInteractionState, getPds, uploadImage, createDiary, parseHubCursor, getEntryLikes, updateDiaryLines, likeEntry, unlikeEntry, clearViewerLikesCache } from '$lib/bsky';
 
 globalThis.fetch = vi.fn();
 
@@ -151,6 +153,7 @@ describe('bsky utils', () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
+    clearViewerLikesCache();
     mockImageCompression.mockImplementation(async (file) => file); // デフォルトではそのまま返す(圧縮なしシミュレーション)
     vi.useFakeTimers();
   });
@@ -335,19 +338,37 @@ describe('bsky utils', () => {
   });
 
   describe('getPostInteractionState', () => {
+    // 自分の like は PDS から読む。既定では自分の like は無い。
+    beforeEach(() => {
+      mockListRecords.mockResolvedValue({ data: { records: [] } });
+    });
+
+    // 実物の Constellation /links と同じ形（linking_records）で返す
+    const linksResponse = (records: { did: string; collection: string; rkey: string }[]) => ({
+      ok: true,
+      json: async () => ({ total: records.length, linking_records: records, cursor: null }),
+    });
+
     it('いいね数と自分のいいね状態を取得できること', async () => {
-      const entryUri = 'at://did:author/app/rkey';
+      const entryUri = 'at://did:author/com.suibari.trilinesat.diary/rkey';
       const viewerDid = 'did:self';
+      const myLike = 'at://did:self/com.suibari.trilinesat.like/1';
 
       (globalThis.fetch as Mock).mockImplementation(async (url: string) => {
-        return {
-          ok: true,
-          json: async () => ([
-            { author: 'did:other' },
-            { author: 'did:self', uri: 'at://did:self/like/1' }
-          ])
-        };
+        const collection = new URL(url).searchParams.get('collection')!;
+        if (collection !== 'com.suibari.trilinesat.like') return linksResponse([]);
+        return linksResponse([
+          { did: 'did:other', collection, rkey: 'o1' },
+          { did: 'did:self', collection, rkey: '1' },
+        ]);
       });
+      mockListRecords.mockImplementation(async ({ collection }: any) => ({
+        data: {
+          records: collection === 'com.suibari.trilinesat.like'
+            ? [{ uri: myLike, cid: 'c', value: { subject: { uri: entryUri, cid: 'x' } } }]
+            : [],
+        },
+      }));
 
       mockGetProfiles.mockResolvedValueOnce({
         data: {
@@ -361,7 +382,22 @@ describe('bsky utils', () => {
       const result = await getPostInteractionState({ uri: entryUri } as any, viewerDid);
 
       expect(result.likeCount).toBe(2);
-      expect(result.viewerLike).toBe('at://did:self/like/1');
+      expect(result.viewerLike).toBe(myLike);
+    });
+
+    it('PDSから自分のlikeを読めない場合はConstellationの結果で判定すること', async () => {
+      const entryUri = 'at://did:author/com.suibari.trilinesat.diary/rkey';
+      (globalThis.fetch as Mock).mockImplementation(async (url: string) => {
+        const collection = new URL(url).searchParams.get('collection')!;
+        if (collection !== 'com.suibari.trilinesat.like') return linksResponse([]);
+        return linksResponse([{ did: 'did:self', collection, rkey: 'l1' }]);
+      });
+      mockListRecords.mockRejectedValue(new Error('PDS down'));
+
+      const result = await getPostInteractionState({ uri: entryUri } as any, 'did:self', true);
+
+      expect(result.likeCount).toBe(1);
+      expect(result.viewerLike).toBe('at://did:self/com.suibari.trilinesat.like/l1');
     });
 
     it('Bsky/Nagiの共有投稿へのいいねを合算し、同じDIDは1つとして数えること', async () => {
@@ -464,6 +500,13 @@ describe('bsky utils', () => {
 
     it('TriLinesのいいね取得をページングし、value配下のDIDも数えること', async () => {
       const entry = { uri: 'at://did:author/blue.trilinesat.diary/rkey' };
+      mockListRecords.mockImplementation(async ({ collection }: any) => ({
+        data: {
+          records: collection === 'blue.trilinesat.like'
+            ? [{ uri: 'at://did:self/blue.trilinesat.like/l2', cid: 'c', value: { subject: { uri: entry.uri, cid: 'x' } } }]
+            : [],
+        },
+      }));
 
       (globalThis.fetch as Mock).mockImplementation(async (url: string) => {
         const u = new URL(url);
@@ -804,6 +847,142 @@ describe('bsky utils', () => {
 
       const entries = await getEntries('did:self');
       expect(entries[0].authorDid).toBe('did:self');
+    });
+  });
+
+  // issue #37: ♡を押してアプリに戻ると消えている。
+  // 書き込みは本人の PDS に即時に入るが、Constellation は非同期に（数秒〜数時間遅れて）反映する。
+  // そのため偽物の Constellation は flush() するまで新しいレコードを返さず、削除も反映しない。
+  describe('like の往復（PDS と Constellation の反映遅れ）', () => {
+    const SELF = 'did:self';
+    const NEW_LIKE = 'com.suibari.trilinesat.like';
+    const LEGACY_LIKE = 'blue.trilinesat.like';
+    const ENTRY = `at://did:author/${NEW_ENTRY}/e1`;
+    const OTHER_ENTRY = `at://did:author/${NEW_ENTRY}/e2`;
+
+    type Rec = { uri: string; cid: string; value: any };
+
+    // 実際に保存・削除する PDS の偽物。1ページ2件に絞ってページングも通す。
+    function createFakePds() {
+      const repos = new Map<string, Rec[]>(); // `${did}/${collection}` -> records
+      let seq = 0;
+      const key = (repo: string, collection: string) => `${repo}/${collection}`;
+      const listOf = (repo: string, collection: string) => repos.get(key(repo, collection)) ?? [];
+      const put = (repo: string, collection: string, value: any): Rec => {
+        const rkey = `r${++seq}`;
+        const rec = { uri: `at://${repo}/${collection}/${rkey}`, cid: `cid${seq}`, value };
+        repos.set(key(repo, collection), [...listOf(repo, collection), rec]);
+        return rec;
+      };
+      return {
+        put,
+        records: listOf,
+        all: () =>
+          [...repos.entries()].flatMap(([k, recs]) => {
+            const [repo, ...rest] = k.split('/');
+            return recs.map((r) => ({ repo, collection: rest.join('/'), rkey: r.uri.split('/').pop()!, value: r.value }));
+          }),
+        createRecord: async ({ repo, collection, record }: any) => {
+          const rec = put(repo, collection, record);
+          return { data: { uri: rec.uri, cid: rec.cid } };
+        },
+        deleteRecord: async ({ repo, collection, rkey }: any) => {
+          repos.set(key(repo, collection), listOf(repo, collection).filter((r) => !r.uri.endsWith(`/${rkey}`)));
+          return { data: {} };
+        },
+        listRecords: async ({ repo, collection, cursor }: any) => {
+          const recs = listOf(repo, collection);
+          const start = cursor ? Number(cursor) : 0;
+          const next = start + 2 < recs.length ? String(start + 2) : undefined;
+          return { data: { records: recs.slice(start, start + 2), cursor: next } };
+        },
+      };
+    }
+
+    let pds: ReturnType<typeof createFakePds>;
+    // Constellation が把握しているレコード（flush 時点の PDS のスナップショット）
+    let indexed: { repo: string; collection: string; rkey: string; value: any }[];
+    const flush = () => { indexed = pds.all(); };
+
+    beforeEach(() => {
+      pds = createFakePds();
+      mockCreateRecord.mockImplementation(pds.createRecord);
+      mockDeleteRecord.mockImplementation(pds.deleteRecord);
+      mockListRecords.mockImplementation(pds.listRecords);
+
+      // 他人の like は反映済み
+      pds.put('did:other', NEW_LIKE, { subject: { uri: ENTRY, cid: 'x' }, createdAt: '2026-12-01T00:00:00Z' });
+      flush();
+
+      // 実物の Constellation と同じ形で返す
+      (globalThis.fetch as Mock).mockImplementation(async (url: string) => {
+        const u = new URL(url);
+        const target = u.searchParams.get('target');
+        const collection = u.searchParams.get('collection');
+        if (u.pathname === '/links/distinct-dids') {
+          return { ok: true, json: async () => ({ total: 0, linking_dids: [], cursor: null }) };
+        }
+        const linking_records = indexed
+          .filter((r) => r.collection === collection && r.value?.subject?.uri === target)
+          .map((r) => ({ did: r.repo, collection: r.collection, rkey: r.rkey }));
+        return { ok: true, json: async () => ({ total: linking_records.length, linking_records, cursor: null }) };
+      });
+    });
+
+    const myLikes = (subject: string) =>
+      [NEW_LIKE, LEGACY_LIKE].flatMap((c) => pds.records(SELF, c)).filter((r) => r.value.subject.uri === subject);
+
+    it('シナリオ1: 押した直後、Constellationに反映される前に読み直しても♡が付いていて、件数に自分を含むこと', async () => {
+      const { uri } = await likeEntry(ENTRY, 'cid-e1');
+
+      clearViewerLikesCache(); // アプリを離れて戻った（モジュールの状態も消えた）想定
+      const state = await getPostInteractionState({ uri: ENTRY } as any, SELF, true);
+
+      expect(state.viewerLike).toBe(uri);
+      expect(state.likeCount).toBe(2); // did:other + 自分
+      expect(state.candidateDids).toEqual(['did:other', SELF]);
+    });
+
+    it('シナリオ1: Constellationに反映された後も自分を二重に数えないこと', async () => {
+      const { uri } = await likeEntry(ENTRY, 'cid-e1');
+      flush();
+
+      clearViewerLikesCache();
+      const state = await getPostInteractionState({ uri: ENTRY } as any, SELF, true);
+
+      expect(state.viewerLike).toBe(uri);
+      expect(state.likeCount).toBe(2);
+    });
+
+    it('シナリオ3: 戻ってきて2回押してもlikeは1件しか作られないこと', async () => {
+      const first = await likeEntry(ENTRY, 'cid-e1');
+      clearViewerLikesCache();
+      const second = await likeEntry(ENTRY, 'cid-e1');
+
+      expect(second.uri).toBe(first.uri);
+      expect(myLikes(ENTRY)).toHaveLength(1);
+      expect(mockCreateRecord).toHaveBeenCalledTimes(1);
+    });
+
+    it('シナリオ3: 外すと新旧コレクションの重複も含めて自分のlikeが全部消え、他の日記のlikeは残ること', async () => {
+      // 既存の重複データ（新2件・旧1件）と、別の日記への like
+      pds.put(SELF, NEW_LIKE, { subject: { uri: ENTRY, cid: 'x' } });
+      pds.put(SELF, NEW_LIKE, { subject: { uri: ENTRY, cid: 'x' } });
+      pds.put(SELF, LEGACY_LIKE, { subject: { uri: ENTRY, cid: 'x' } });
+      const keep = pds.put(SELF, NEW_LIKE, { subject: { uri: OTHER_ENTRY, cid: 'y' } });
+      flush();
+
+      await unlikeEntry(ENTRY);
+
+      expect(myLikes(ENTRY)).toHaveLength(0);
+      expect(myLikes(OTHER_ENTRY).map((r) => r.uri)).toEqual([keep.uri]);
+      expect(mockDeleteRecord).toHaveBeenCalledTimes(3);
+
+      // Constellation にはまだ削除前の like が残っているが、自分の分は PDS を正とする
+      clearViewerLikesCache();
+      const state = await getPostInteractionState({ uri: ENTRY } as any, SELF, true);
+      expect(state.viewerLike).toBeUndefined();
+      expect(state.likeCount).toBe(1); // did:other だけ
     });
   });
 });
