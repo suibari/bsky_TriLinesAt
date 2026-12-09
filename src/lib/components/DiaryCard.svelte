@@ -118,23 +118,16 @@
     try {
       if (originalLiked) {
         // Unlike Logic
-        if (originalUri) {
-          // Optimistic UI update: Remove like
-          liked = false;
-          myLikeUri = undefined;
-          if (!viewerSharedLike) {
-            likes = Math.max(0, likes - 1);
-            likeAvatars = likeAvatars.filter((p) => p.did !== $session.did);
-          }
-
-          // Actual API call
-          await unlikeEntry(originalUri);
-        } else {
-          // If we think it's liked but have no URI, we can't delete it easily.
-          // But we MUST NOT try to create a new one (double like).
-          // For now, we just refresh the likes to sync state.
-          await loadLikes();
+        // Optimistic UI update: Remove like
+        liked = false;
+        myLikeUri = undefined;
+        if (!viewerSharedLike) {
+          likes = Math.max(0, likes - 1);
+          likeAvatars = likeAvatars.filter((p) => p.did !== $session.did);
         }
+
+        // Actual API call: removes every like the viewer has on this entry (duplicates included)
+        await unlikeEntry(entry.uri);
       } else {
         // Like Logic
         // Optimistic UI update: Add like

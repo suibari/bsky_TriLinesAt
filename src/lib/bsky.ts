@@ -706,10 +706,69 @@ export async function getFollows(did: string) {
   return follows;
 }
 
-export async function likeEntry(uri: string, cid: string) {
+// The viewer's own likes, read from their PDS: subject (diary) URI -> like record URIs.
+// Constellation indexes likes asynchronously (seconds to hours behind), so it can't tell
+// whether the viewer has liked an entry right after they did. The PDS is always current.
+type ViewerLikes = Map<string, string[]>;
+
+// One read shared by every card on a page; kept fresh by likeEntry/unlikeEntry.
+const VIEWER_LIKES_TTL_MS = 30_000;
+let viewerLikesCache: { did: string; at: number; promise: Promise<ViewerLikes> } | null = null;
+
+export function clearViewerLikesCache() {
+  viewerLikesCache = null;
+}
+
+async function fetchViewerLikes(did: string): Promise<ViewerLikes> {
+  const agent = getAgent();
+  const likes: ViewerLikes = new Map();
+  for (const collection of LIKE_COLLECTIONS) {
+    let cursor: string | undefined;
+    do {
+      const { data } = await agent.api.com.atproto.repo.listRecords({
+        repo: did,
+        collection,
+        limit: 100,
+        cursor,
+      });
+      for (const record of data.records) {
+        const subject = (record.value as any)?.subject?.uri;
+        if (!subject) continue;
+        likes.set(subject, [...(likes.get(subject) ?? []), record.uri]);
+      }
+      cursor = data.cursor;
+    } while (cursor);
+  }
+  return likes;
+}
+
+export function getViewerLikes(did: string, { fresh = false } = {}): Promise<ViewerLikes> {
+  const cached = viewerLikesCache;
+  if (!fresh && cached && cached.did === did && Date.now() - cached.at < VIEWER_LIKES_TTL_MS) {
+    return cached.promise;
+  }
+  const promise = fetchViewerLikes(did);
+  viewerLikesCache = { did, at: Date.now(), promise };
+  // Don't keep a failed read around; the next caller retries.
+  promise.catch(() => {
+    if (viewerLikesCache?.promise === promise) viewerLikesCache = null;
+  });
+  return promise;
+}
+
+function setCachedViewerLikes(did: string, likes: ViewerLikes) {
+  viewerLikesCache = { did, at: Date.now(), promise: Promise.resolve(likes) };
+}
+
+// Like an entry once: an existing like on the viewer's PDS is reused instead of adding a duplicate.
+export async function likeEntry(uri: string, cid: string): Promise<{ uri: string }> {
   const agent = getAgent();
   const sessionDid = get(session).did;
   if (!sessionDid) throw new Error("Not authenticated");
+
+  const likes = await getViewerLikes(sessionDid, { fresh: true });
+  const existing = likes.get(uri);
+  if (existing?.length) return { uri: existing[0] };
 
   const record: TriLinesLike = {
     subject: { uri, cid },
@@ -721,24 +780,32 @@ export async function likeEntry(uri: string, cid: string) {
     collection: IDS.TriLinesLike,
     record: record as any
   });
+  likes.set(uri, [data.uri]);
+  setCachedViewerLikes(sessionDid, likes);
   return data;
 }
 
-export async function unlikeEntry(uri: string) {
+// Remove every like the viewer has on an entry (both collections), which also cleans up duplicates.
+export async function unlikeEntry(subjectUri: string) {
   const agent = getAgent();
-  // Parse URI to get repo, collection, rkey
-  const parts = uri.split('/');
-  const rkey = parts.pop();
-  const collection = parts.pop();
-  const repo = parts.pop();
+  const sessionDid = get(session).did;
+  if (!sessionDid) throw new Error("Not authenticated");
 
-  if (!repo || !collection || !rkey) throw new Error("Invalid URI");
-
-  await agent.api.com.atproto.repo.deleteRecord({
-    repo,
-    collection,
-    rkey
-  });
+  const likes = await getViewerLikes(sessionDid, { fresh: true });
+  const likeUris = likes.get(subjectUri) ?? [];
+  try {
+    for (const likeUri of likeUris) {
+      const [repo, collection, rkey] = likeUri.replace('at://', '').split('/');
+      if (!repo || !collection || !rkey) throw new Error("Invalid URI");
+      await agent.api.com.atproto.repo.deleteRecord({ repo, collection, rkey });
+    }
+  } catch (e) {
+    // Some deletions may have gone through before the failure; re-read next time.
+    clearViewerLikesCache();
+    throw e;
+  }
+  likes.delete(subjectUri);
+  setCachedViewerLikes(sessionDid, likes);
 }
 
 // Stars on an entry, from both the new and the legacy like collections.
@@ -821,6 +888,7 @@ export async function deleteAllData(did: string) {
       });
     });
   }
+  clearViewerLikesCache();
 }
 
 // Collect every DID linking to `target` via Constellation (paginated, de-duplicated server side)
@@ -870,20 +938,27 @@ export async function getSharedPostLikerDids(entry: TriLinesEntry): Promise<stri
 
 export async function getPostInteractionState(entry: TriLinesEntry, viewerDid?: string, skipAvatarFetch = false) {
   try {
-    const [links, sharedLikerDids] = await Promise.all([
+    const [links, sharedLikerDids, viewerLikes] = await Promise.all([
       getEntryLikes(entry.uri),
       getSharedPostLikerDids(entry),
+      // Without a PDS read (signed out, or it failed) fall back to what Constellation knows.
+      viewerDid && viewerDid === get(session).did
+        ? getViewerLikes(viewerDid).catch((e) => {
+            console.warn("Failed to read own likes from PDS", e);
+            return null;
+          })
+        : Promise.resolve(null),
     ]);
-    const trilinesLikerDids = links.map(linkAuthorDid).filter(Boolean) as string[];
-    // Same DID liking on multiple services counts as one
-    const likerDids = Array.from(new Set([...trilinesLikerDids, ...sharedLikerDids]));
-    const likeCount = likerDids.length;
-    const viewerSharedLike = !!viewerDid && sharedLikerDids.includes(viewerDid);
     let viewerLikeUri: string | undefined;
-    let avatars: any[] = [];
-    let candidateDids: string[] = [];
+    let trilinesLikerDids = links.map(linkAuthorDid).filter(Boolean) as string[];
 
-    if (viewerDid) {
+    if (viewerDid && viewerLikes) {
+      // The PDS is authoritative for the viewer: Constellation may still miss a new like or
+      // still list a deleted one, so the viewer's own links there are ignored.
+      viewerLikeUri = viewerLikes.get(entry.uri)?.[0];
+      trilinesLikerDids = trilinesLikerDids.filter((did) => did !== viewerDid);
+      if (viewerLikeUri) trilinesLikerDids.push(viewerDid);
+    } else if (viewerDid) {
       const myLike = links.find((l: any) => linkAuthorDid(l) === viewerDid);
 
       if (myLike) {
@@ -899,6 +974,13 @@ export async function getPostInteractionState(entry: TriLinesEntry, viewerDid?: 
         }
       }
     }
+
+    // Same DID liking on multiple services counts as one
+    const likerDids = Array.from(new Set([...trilinesLikerDids, ...sharedLikerDids]));
+    const likeCount = likerDids.length;
+    const viewerSharedLike = !!viewerDid && sharedLikerDids.includes(viewerDid);
+    let avatars: any[] = [];
+    let candidateDids: string[] = [];
 
     // Get candidate DIDs (limit 5)
     candidateDids = likerDids.slice(0, 5);
