@@ -1,13 +1,15 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { get } from 'svelte/store';
 import { hasCurrentWritePermissions, isPermissionError } from '$lib/auth/permissions';
 
 const mocks = vi.hoisted(() => ({
-  init: vi.fn(), redirect: vi.fn(), signOut: vi.fn(), agent: vi.fn(function () {})
+  init: vi.fn(), redirect: vi.fn(), signIn: vi.fn(), signOut: vi.fn(), agent: vi.fn(function () {}),
+  goto: vi.fn()
 }));
 vi.mock('$lib/auth/client', () => ({ createClient: async () => ({
-  init: mocks.init, signInRedirect: mocks.redirect
+  init: mocks.init, signInRedirect: mocks.redirect, signIn: mocks.signIn
 }) }));
+vi.mock('$app/navigation', () => ({ goto: mocks.goto }));
 vi.mock('@atproto/api', () => ({ Agent: mocks.agent }));
 import { initSession, session } from '$lib/auth/session';
 
@@ -71,5 +73,66 @@ describe('OAuth scope migration', () => {
     expect(isPermissionError({ error: 'InvalidScope' })).toBe(true);
     expect(isPermissionError({ status: 500 })).toBe(false);
     expect(isPermissionError(new Error('Network failure'))).toBe(false);
+  });
+});
+
+describe('did hint auto login', () => {
+  const DID = 'did:plc:abcdefghijklmnopqrstuvwx';
+  const entry = `/entry/${DID}/3abc`;
+
+  function visit(path: string) {
+    vi.stubGlobal('window', { location: { href: `https://trilinesat.suibari.com${path}` } });
+  }
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('starts OAuth with the hinted DID when signed out, returning to the entry page', async () => {
+    visit(`${entry}?did=${encodeURIComponent(DID)}`);
+    mocks.init.mockResolvedValue(undefined);
+    mocks.signIn.mockResolvedValue(undefined);
+    await initSession();
+    expect(mocks.goto).toHaveBeenCalledWith(entry, expect.objectContaining({ replaceState: true }));
+    expect(mocks.signIn).toHaveBeenCalledWith(DID, { state: entry });
+  });
+
+  it('keeps the existing session and does not start OAuth when already signed in', async () => {
+    visit(`${entry}?did=${encodeURIComponent('did:plc:zzzzzzzzzzzzzzzzzzzzzzzz')}`);
+    mocks.init.mockResolvedValue({ session: oauthSession(current) });
+    await initSession();
+    expect(mocks.signIn).not.toHaveBeenCalled();
+    expect(mocks.goto).toHaveBeenCalledWith(entry, expect.objectContaining({ replaceState: true }));
+    expect(get(session).did).toBe('did:plc:test');
+  });
+
+  it('strips a malformed hint without starting OAuth', async () => {
+    visit('/?did=alice.bsky.social');
+    mocks.init.mockResolvedValue(undefined);
+    await initSession();
+    expect(mocks.signIn).not.toHaveBeenCalled();
+    expect(mocks.goto).toHaveBeenCalledWith('/', expect.objectContaining({ replaceState: true }));
+    expect(get(session).loading).toBe(false);
+  });
+
+  it('falls back to the signed-out view if starting OAuth fails', async () => {
+    visit(`${entry}?did=${encodeURIComponent(DID)}`);
+    mocks.init.mockResolvedValue(undefined);
+    mocks.signIn.mockRejectedValue(new Error('aborted'));
+    await initSession();
+    expect(get(session)).toMatchObject({ isAuthenticated: false, loading: false });
+  });
+
+  it('returns to the page stored in the OAuth state after the callback', async () => {
+    visit('/');
+    mocks.init.mockResolvedValue({ session: oauthSession(current), state: entry });
+    await initSession();
+    expect(get(session).isAuthenticated).toBe(true);
+    expect(mocks.goto).toHaveBeenCalledWith(entry, { replaceState: true });
+  });
+
+  it('does not navigate for non-path states', async () => {
+    visit('/');
+    mocks.init.mockResolvedValue({ session: oauthSession(current), state: 'state' });
+    await initSession();
+    expect(mocks.goto).not.toHaveBeenCalled();
   });
 });
